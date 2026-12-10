@@ -1,0 +1,25 @@
+#!/bin/sh
+# Initialisation du HyperPixel 2.1 Round quand RPi.GPIO est la surcouche lgpio
+# (Trixie et au-dela).
+#
+# Le ST7701 se configure par un SPI logiciel sur GPIO 10/11, les memes broches
+# que le bus i2c-gpio du tactile. L ancien RPi.GPIO ecrivait dans les registres
+# sans rien demander au noyau ; la surcouche lgpio, elle, se voit refuser une
+# broche deja attribuee ("GPIO not allocated"). On detache donc le bus tactile
+# le temps de l init, puis on le rattache.
+#
+# A la sortie du script lgpio relache aussi GPIO 18, le chip-select du ST7701,
+# qui retomberait en entree : le trafic I2C du tactile serait alors lu par la
+# dalle comme des commandes. pinctrl le remet en sortie a l etat haut, comme le
+# laissait l ancien RPi.GPIO.
+DRV=/sys/bus/platform/drivers/i2c-gpio
+DEV=i2c@0
+
+[ -e "$DRV/$DEV" ] && echo "$DEV" > "$DRV/unbind"
+
+/usr/bin/hyperpixel2r-init
+rc=$?
+
+pinctrl set 18 op dh
+echo "$DEV" > "$DRV/bind" || rc=1
+exit $rc
