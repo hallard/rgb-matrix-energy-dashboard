@@ -1,0 +1,29 @@
+[Unit]
+Description=Energy Dashboard (HyperPixel 2.1 Round, 480x480, pile KMS)
+Documentation=file:///home/pi/rgb-matrix-energy-dashboard
+After=network-online.target
+Wants=network-online.target
+# Variante pour la pile KMS : overlay vc4-kms-dpi-hyperpixel2r charge par-dessus
+# vc4-kms-v3d, disponible a partir de Trixie. Le pilote noyau
+# panel-sitronix-st7701 envoie lui-meme la sequence d initialisation de la dalle,
+# il n y a donc aucun hyperpixel2r-init.service a attendre, contrairement a
+# hyperpixel-dashboard.service qui sert la pile historique bcm2708_fb.
+# Le framebuffer expose par DRM y est en RGB565 16 bits et non en 32 bits.
+
+[Service]
+Type=simple
+# root est requis pour detacher la console texte du framebuffer et piloter le
+# retroeclairage ; /dev/fb0 seul serait accessible au groupe video.
+User=root
+WorkingDirectory=/home/pi/rgb-matrix-energy-dashboard
+ExecStart=/usr/bin/python3 /home/pi/rgb-matrix-energy-dashboard/hyperpixel_dashboard.py /home/pi/rgb-matrix-energy-dashboard/config_hyperpixel.yaml
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=hyperpixel-dashboard
+
+[Install]
+WantedBy=multi-user.target
