@@ -21,6 +21,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from energy_dashboard import (State, day_totals, fmt_axis, fmt_kwh, init_db,
                               load_history, logger_thread, mqtt_thread,
+                              stored_day_totals,
                               network_up, nice_step, persist_to_disk)
 import night_clock
 from fb_display import FramebufferDisplay
@@ -485,8 +486,11 @@ def main():
             end = None if day_offset == 0 else t0 + day_offset * 86400
             hist = load_history(db, bucket_min, hist_cols, end)
             next_load = t0 + 30
-        draw_round(img, d, fonts, colors, state.snapshot(),
-                   day_totals(db, state.snapshot_kwh()),
+        # En direct, les bilans viennent des compteurs ; sur une journee passee
+        # ce sont ceux conserves pour cette date, pas ceux d'aujourd'hui.
+        day = (day_totals(db, state.snapshot_kwh()) if day_offset == 0
+               else stored_day_totals(db, t0 + day_offset * 86400))
+        draw_round(img, d, fonts, colors, state.snapshot(), day,
                    state.snapshot_battery(), hist, layout,
                    int(t0 * 3) % 3, day_offset)
         fb.show(img)

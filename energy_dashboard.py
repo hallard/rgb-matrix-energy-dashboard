@@ -95,6 +95,12 @@ DB_SCHEMA = """
         use  REAL,
         exp  REAL
     );
+    CREATE TABLE IF NOT EXISTS daily (
+        day  TEXT PRIMARY KEY,
+        prod REAL,
+        use  REAL,
+        exp  REAL
+    );
 """
 
 
@@ -180,22 +186,82 @@ def prune_history(db, window_seconds):
     db.execute("DELETE FROM history WHERE ts < ?", (cutoff,))
 
 
-def update_day_baseline(db, prod, use, exp):
+def update_day_baseline(db, prod, use, exp, now=None):
     """Capture/refresh the midnight reference for the lifetime kWh counters.
     Re-baselines on a new local day, on first run, or if a counter went
     backwards (meter reset). No-op until all three values are available."""
     if prod is None or use is None or exp is None:
         return
-    today = time.strftime("%Y-%m-%d")
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
     row = db.execute("SELECT day, prod, use, exp FROM day_base WHERE id=1").fetchone()
     if row is None:
         db.execute("INSERT INTO day_base (id, day, prod, use, exp) VALUES (1,?,?,?,?)",
                    (today, prod, use, exp))
         return
     bday, bprod, buse, bexp = row
-    if bday != today or prod < bprod or use < buse or exp < bexp:
-        db.execute("UPDATE day_base SET day=?, prod=?, use=?, exp=? WHERE id=1",
-                   (today, prod, use, exp))
+    cur = (prod, use, exp)
+    if bday != today:
+        base = cur
+    else:
+        done = db.execute("SELECT prod, use, exp FROM daily WHERE day=?",
+                          (today,)).fetchone() or (0.0, 0.0, 0.0)
+        # A counter that went backwards (meter reset) gets its reference
+        # shifted so the day carries on from what was already counted instead
+        # of restarting from zero. The other counters keep theirs: re-basing
+        # them too would drop what they counted since the last sample.
+        base = tuple(b if c - b >= d - _KWH_EPS else c - d
+                     for c, b, d in zip(cur, (bprod, buse, bexp), done))
+        if base == (bprod, buse, bexp):
+            return
+    db.execute("UPDATE day_base SET day=?, prod=?, use=?, exp=? WHERE id=1",
+               (today,) + base)
+
+
+# Slack allowed before a total is considered to have gone backwards: the
+# counters are floats published with a few decimals.
+_KWH_EPS = 0.001
+# A sample older than this means the dashboard was not running: the energy
+# counted since then cannot be attributed to a single day.
+_CONTINUITY_SEC = 300
+
+
+def store_day_total(db, prod, use, exp, now=None):
+    """Keep one row a day in `daily` with that day's totals (prod, use, exp).
+
+    Called on every sample, *before* update_day_baseline(): the row of the
+    current day is simply overwritten with the running delta, so the last
+    write of a day is its total and nothing special is needed at midnight.
+    The first sample after midnight still belongs to the day being closed; it
+    is only recorded when the previous sample is recent, otherwise the delta
+    would also hold whatever was consumed while the dashboard was off.
+    """
+    if prod is None or use is None or exp is None:
+        return
+    row = db.execute("SELECT day, prod, use, exp FROM day_base WHERE id=1").fetchone()
+    if row is None:
+        return
+    bday, bprod, buse, bexp = row
+    now = time.time() if now is None else now
+    if bday != time.strftime("%Y-%m-%d", time.localtime(now)):
+        last = db.execute("SELECT max(ts) FROM history").fetchone()[0]
+        if last is None or now - last > _CONTINUITY_SEC:
+            return
+    tot = (prod - bprod, use - buse, exp - bexp)
+    old = db.execute("SELECT prod, use, exp FROM daily WHERE day=?",
+                     (bday,)).fetchone()
+    if min(tot) < 0 or (old and any(t < o - _KWH_EPS for t, o in zip(tot, old))):
+        return      # meter reset: update_day_baseline() re-bases first
+    db.execute("INSERT OR REPLACE INTO daily (day, prod, use, exp) VALUES (?,?,?,?)",
+               (bday,) + tot)
+
+
+def stored_day_totals(db, when):
+    """Totals kept for the local day containing the unix time `when`.
+    Same order as day_totals(): (prod, use, export), None when unknown."""
+    day = time.strftime("%Y-%m-%d", time.localtime(when))
+    row = db.execute("SELECT prod, use, exp FROM daily WHERE day=?",
+                     (day,)).fetchone()
+    return tuple(row) if row else (None, None, None)
 
 
 def day_totals(db, snap_kwh):
@@ -355,6 +421,7 @@ def logger_thread(ram_db, state, disk_path, sample_sec, backup_sec, window_secon
         # Refresh the midnight reference for the daily kWh totals.
         kprod, kuse, _gimp, kexp, _sdir = state.snapshot_kwh()
         try:
+            store_day_total(ram_db, kprod, kuse, kexp)
             update_day_baseline(ram_db, kprod, kuse, kexp)
         except sqlite3.Error as e:
             logging.error("DB baseline: %s", e)
