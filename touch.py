@@ -11,7 +11,8 @@ import struct
 import threading
 import time
 
-EV_KEY, EV_ABS = 0x01, 0x03
+EV_SYN, EV_KEY, EV_ABS = 0x00, 0x01, 0x03
+SYN_REPORT = 0x00
 BTN_TOUCH = 0x14a
 ABS_X, ABS_Y = 0x00, 0x01
 
@@ -68,38 +69,65 @@ class TouchWatcher(threading.Thread):
         except IndexError:
             return None
 
+    def _decide(self, x0, y0, x, y):
+        """Geste correspondant a un contact allant de (x0, y0) a (x, y)."""
+        if None in (x0, y0, x, y):
+            return "tap"
+        dx, dy = x - x0, y - y0
+        if max(abs(dx), abs(dy)) < self.swipe_min:
+            return "tap"
+        if abs(dx) >= abs(dy):
+            return "right" if dx > 0 else "left"
+        return "down" if dy > 0 else "up"
+
+    def decoder(self):
+        """Renvoie une fonction feed(etype, code, value) -> geste ou None.
+
+        Dans une trame le noyau envoie BTN_TOUCH *avant* ABS_X et ABS_Y. Relever
+        le point de depart a l'instant du BTN_TOUCH prendrait donc les
+        coordonnees du contact precedent, et chaque geste serait mesure depuis
+        l'endroit ou le doigt s'etait leve la fois d'avant : un simple appui
+        ailleurs sur l'ecran passait pour un glissement. Le point de depart
+        est donc releve au SYN_REPORT qui clot la trame de l'appui.
+        """
+        st = {"x": None, "y": None, "x0": None, "y0": None,
+              "down": False, "pending": False}
+
+        def feed(etype, code, value):
+            if etype == EV_ABS:
+                if code == ABS_X:
+                    st["x"] = value
+                elif code == ABS_Y:
+                    st["y"] = value
+            elif etype == EV_KEY and code == BTN_TOUCH:
+                if value == 1:
+                    st["pending"] = True
+                elif value == 0 and (st["down"] or st["pending"]):
+                    if st["pending"]:          # appui et relachement sans SYN
+                        st["x0"], st["y0"] = st["x"], st["y"]
+                    st["down"] = st["pending"] = False
+                    return self._decide(st["x0"], st["y0"], st["x"], st["y"])
+            elif etype == EV_SYN and code == SYN_REPORT and st["pending"]:
+                st["pending"], st["down"] = False, True
+                st["x0"], st["y0"] = st["x"], st["y"]
+            return None
+
+        return feed
+
     def run(self):
         if not self.device:
             return
         while True:
             try:
                 with open(self.device, "rb", buffering=0) as f:
-                    x = y = x0 = y0 = None
-                    down = False
+                    feed = self.decoder()
                     while True:
                         data = f.read(_SIZE)
                         if len(data) < _SIZE:
                             break
                         _, _, etype, code, value = struct.unpack(_FMT, data)
-                        if etype == EV_ABS:
-                            if code == ABS_X:
-                                x = value
-                            elif code == ABS_Y:
-                                y = value
-                        elif etype == EV_KEY and code == BTN_TOUCH:
-                            if value == 1:
-                                down, x0, y0 = True, x, y
-                            elif value == 0 and down:
-                                down = False
-                                if None in (x0, y0, x, y):
-                                    self._emit("tap")
-                                    continue
-                                dx, dy = x - x0, y - y0
-                                if max(abs(dx), abs(dy)) < self.swipe_min:
-                                    self._emit("tap")
-                                elif abs(dx) >= abs(dy):
-                                    self._emit("right" if dx > 0 else "left")
-                                else:
-                                    self._emit("down" if dy > 0 else "up")
+                        gesture = feed(etype, code, value)
+                        if gesture:
+                            self._emit(gesture)
             except OSError:
                 time.sleep(2)   # peripherique absent ou retire : on reessaie
